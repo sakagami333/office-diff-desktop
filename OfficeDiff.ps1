@@ -102,48 +102,81 @@ function Get-Rels($Zip, [string]$PartPath) {
 
 # ========================================================================= Word
 
-function Get-WordParaText($P, $Ns) {
+function Get-WordParaRaw($P, $Ns) {
+    # 段落の文字。変更履歴は「すべて承諾した」状態で読む: 挿入（w:ins・w:moveTo）は含め、
+    # 削除（w:del・w:moveFrom）は含めない。テキストボックスの中（段落の文章ではない）も含めない
     $sb = New-Object System.Text.StringBuilder
-    foreach ($n in $P.SelectNodes('.//w:r/w:t | .//w:r/w:tab | .//w:r/w:br | .//w:r/w:cr', $Ns)) {
+    $keep = 'not(ancestor::w:del) and not(ancestor::w:moveFrom) and not(ancestor::w:txbxContent)'
+    foreach ($n in $P.SelectNodes(".//w:r[$keep]/w:t | .//w:r[$keep]/w:tab | .//w:r[$keep]/w:br | .//w:r[$keep]/w:cr", $Ns)) {
         switch ($n.LocalName) {
             't'   { [void]$sb.Append($n.InnerText) }
             'tab' { [void]$sb.Append("`t") }
             default { [void]$sb.Append(' ') }
         }
     }
-    return $sb.ToString().Trim()
+    return $sb.ToString()
 }
 
-function Add-WordBlocks($Nodes, $Ns, $Styles, $Lines) {
+function Get-WordParaText($P, $Ns) { return (Get-WordParaRaw $P $Ns).Trim() }
+
+function Test-WordMarkDeleted($P, $Ns) {
+    # 段落記号（改行）が変更履歴で削除されている → 承諾すると次の段落とつながる
+    return [bool]$P.SelectSingleNode('w:pPr/w:rPr/w:del', $Ns)
+}
+
+function Add-WordPara($Node, [string]$Text, $Ns, $Styles, $Lines) {
+    # 1つの段落を出力する。書式（見出し・箇条書き）は $Node に従う
+    $Text = $Text.Trim()
+    if (-not $Text) { return }
+    $styleName = ''
+    $ps = $Node.SelectSingleNode('w:pPr/w:pStyle', $Ns)
+    if ($ps) {
+        $id = $ps.GetAttribute('val', $OOXML.w)
+        $styleName = $(if ($Styles.ContainsKey($id)) { $Styles[$id] } else { $id })
+    }
+    if ($styleName -match '^(?i:heading|見出し)\s*(\d)') {
+        $Lines.Add('')
+        $Lines.Add(('#' * [int]$Matches[1]) + ' ' + $Text)
+    } elseif ($styleName -match '(?i)list' -or $Node.SelectSingleNode('w:pPr/w:numPr', $Ns)) {
+        $Lines.Add('・' + $Text)
+    } else {
+        $Lines.Add($Text)
+    }
+}
+
+function Complete-WordPending($State, $Ns, $Styles, $Lines) {
+    # つなげる先の段落が無い（表や文書の終わりが来た）ときは、そのまま1つの段落として出す
+    if ($State.Pending.Trim() -and $State.Last) { Add-WordPara $State.Last $State.Pending $Ns $Styles $Lines }
+    $State.Pending = ''
+}
+
+function Add-WordBlocks($Nodes, $Ns, $Styles, $Lines, $State) {
     foreach ($node in $Nodes) {
         switch ($node.LocalName) {
             'p' {
-                $text = Get-WordParaText $node $Ns
-                if (-not $text) { continue }
-                $styleName = ''
-                $ps = $node.SelectSingleNode('w:pPr/w:pStyle', $Ns)
-                if ($ps) {
-                    $id = $ps.GetAttribute('val', $OOXML.w)
-                    $styleName = $(if ($Styles.ContainsKey($id)) { $Styles[$id] } else { $id })
-                }
-                if ($styleName -match '^(?i:heading|見出し)\s*(\d)') {
-                    $Lines.Add('')
-                    $Lines.Add(('#' * [int]$Matches[1]) + ' ' + $text)
-                } elseif ($styleName -match '(?i)list' -or $node.SelectSingleNode('w:pPr/w:numPr', $Ns)) {
-                    $Lines.Add('・' + $text)
+                if (Test-WordMarkDeleted $node $Ns) {
+                    $State.Pending += (Get-WordParaRaw $node $Ns)
+                    $State.Last = $node
                 } else {
-                    $Lines.Add($text)
+                    Add-WordPara $node ($State.Pending + (Get-WordParaRaw $node $Ns)) $Ns $Styles $Lines
+                    $State.Pending = ''
                 }
             }
             'tbl' {
+                Complete-WordPending $State $Ns $Styles $Lines
                 $Lines.Add('')
                 $first = $true
                 foreach ($tr in $node.SelectNodes('w:tr', $Ns)) {
+                    if ($tr.SelectSingleNode('w:trPr/w:del', $Ns)) { continue }   # 変更履歴で削除された行は出さない
                     $cells = @()
                     foreach ($tc in $tr.SelectNodes('w:tc', $Ns)) {
-                        $ptexts = @()
-                        foreach ($p in $tc.SelectNodes('.//w:p', $Ns)) { $ptexts += (Get-WordParaText $p $Ns) }
-                        $cells += (($ptexts -join ' ').Trim())
+                        # セルの中の段落をつなげる。改行が削除された段落は、次の段落と間を空けずにつなげる
+                        $sb = New-Object System.Text.StringBuilder
+                        foreach ($p in $tc.SelectNodes('w:p', $Ns)) {
+                            [void]$sb.Append((Get-WordParaRaw $p $Ns))
+                            if (-not (Test-WordMarkDeleted $p $Ns)) { [void]$sb.Append("`n") }
+                        }
+                        $cells += ($sb.ToString().Trim() -replace "`n", ' ')
                     }
                     $Lines.Add('| ' + ($cells -join ' | ') + ' |')
                     if ($first) { $Lines.Add('|' + ('---|' * $cells.Count)); $first = $false }
@@ -153,7 +186,7 @@ function Add-WordBlocks($Nodes, $Ns, $Styles, $Lines) {
             'sdt' {
                 # 目次などのコンテンツコントロールの中身
                 $content = $node.SelectSingleNode('w:sdtContent', $Ns)
-                if ($content) { Add-WordBlocks $content.ChildNodes $Ns $Styles $Lines }
+                if ($content) { Add-WordBlocks $content.ChildNodes $Ns $Styles $Lines $State }
             }
         }
     }
@@ -174,7 +207,9 @@ function Get-WordLines($Zip) {
     }
     $lines = New-Object System.Collections.Generic.List[string]
     $body = $doc.SelectSingleNode('/w:document/w:body', $ns)
-    Add-WordBlocks $body.ChildNodes $ns $styles $lines
+    $state = @{ Pending = ''; Last = $null }   # 改行が削除された段落の文字（次の段落の先頭につなげる）
+    Add-WordBlocks $body.ChildNodes $ns $styles $lines $state
+    Complete-WordPending $state $ns $styles $lines
     # 先頭・末尾の空行と、連続する空行を整理
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($l in $lines) {

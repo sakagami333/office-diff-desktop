@@ -235,3 +235,41 @@ def test_Excel_xlsmとxlsxは比較できる_ほかの種類とは不可(samples
     assert res.returncode == 0, res.stdout + res.stderr
     res = run_tool(samples / 'v1' / '研修実績.xlsx', samples / 'v1' / '研修案内.pptx', outdir=samples / OUT)
     assert res.returncode == 1 and '同じ種類' in res.stdout
+
+
+# ------------------------------------------------------------- 変更履歴
+
+def test_Word_変更履歴をすべて承諾した状態で読む(tmp_path):
+    # tests/make_tracked_sample.py は PR コメント版（office-diff-sample）と共通。両版が同じ EXPECTED になること
+    sys.path.insert(0, str(ROOT / 'tests'))
+    from make_tracked_sample import EXPECTED, main as make_tracked
+    make_tracked(tmp_path / 't.docx')
+    script = (f". '{ROOT / 'OfficeDiff.ps1'}'; $z = Open-OfficeZip '{tmp_path / 't.docx'}'; "
+              "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (Get-WordLines $z) -join \"`n\"")
+    res = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+                         capture_output=True, text=True, encoding='utf-8')
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.rstrip('\r\n').replace('\r\n', '\n') == EXPECTED.rstrip('\n')
+
+
+def test_Word_変更履歴つきファイルの差分(samples, tmp_path):
+    # 教材 3.1.2 で起きた「サイトを利用開始すると」→「サイトアカウントを作成すると」の修正（変更履歴オン）
+    import docx
+    sys.path.insert(0, str(ROOT / 'tests'))
+    from make_tracked_sample import main as make_tracked
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    d = docx.Document()
+    d.add_heading('手順', 1)
+    d.add_paragraph('サイトを利用開始すると、画面上にキーが表示されます。')
+    d.add_paragraph('これはつながる')
+    d.save(tmp_path / 'a' / 'm.docx')
+    os.utime(tmp_path / 'a' / 'm.docx', (1_700_000_000, 1_700_000_000))
+    make_tracked(tmp_path / 'b' / 'm.docx')
+    res = run_tool(tmp_path / 'a' / 'm.docx', tmp_path / 'b' / 'm.docx', outdir=tmp_path / OUT)
+    assert res.returncode == 0, res.stdout + res.stderr
+    d = output_diff(tmp_path / OUT)
+    assert '-サイトを利用開始すると、画面上にキーが表示されます。' in d
+    assert '+サイトアカウントを作成すると、画面上にキーが表示されます。' in d
+    assert '-これはつながる' in d and '+これはつながる段落です。' in d
+    assert 'この行は削除された' not in d
